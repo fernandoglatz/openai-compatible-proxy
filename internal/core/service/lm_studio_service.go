@@ -236,6 +236,28 @@ func (service *LMStudioService) doRequestWithWOL(ctx context.Context, req *http.
 	return nil, err
 }
 
+// DoUpstreamRequest sends body to LM Studio at path, authenticated with LM Studio's
+// own key and with Wake-on-LAN retries, and returns the response as-is (error
+// statuses included). The caller must close the response body. It serves callers
+// that translate the response instead of streaming it verbatim, like the Ollama API.
+func (service *LMStudioService) DoUpstreamRequest(ctx context.Context, method string, path string, body []byte) (*http.Response, error) {
+	url := service.lmStudioAPI.GetBaseURL() + path
+	log.Info(ctx).Msg(fmt.Sprintf("Sending %s request to LM Studio: %s", method, url))
+
+	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	apiKey := config.ApplicationConfig.LMStudio.APIKey
+	if utils.IsNotEmptyStr(apiKey) {
+		req.Header.Set(constants.AUTHORIZATION, constants.BEARER_PREFIX+apiKey)
+	}
+
+	return service.doRequestWithWOL(ctx, req)
+}
+
 // ProxyRequestStreaming forwards a request to LM Studio API with streaming support
 func (service *LMStudioService) ProxyRequestStreaming(ctx context.Context, ginCtx *gin.Context, method string, path string, requestBody []byte, headers http.Header) error {
 	log.Info(ctx).Msg(fmt.Sprintf("Proxying %s request to LM Studio at path: %s", method, path))
@@ -257,10 +279,10 @@ func (service *LMStudioService) ProxyRequestStreaming(ctx context.Context, ginCt
 		return err
 	}
 
-	// Copy headers from the original request, dropping the caller credentials so
-	// the proxy tokens are never exposed to LM Studio
+	// Copy headers from the original request, dropping the caller credentials (Bearer
+	// or Anthropic-style x-api-key) so the proxy tokens are never exposed to LM Studio
 	for key, values := range headers {
-		if strings.EqualFold(key, constants.AUTHORIZATION) {
+		if strings.EqualFold(key, constants.AUTHORIZATION) || strings.EqualFold(key, constants.X_API_KEY) {
 			continue
 		}
 

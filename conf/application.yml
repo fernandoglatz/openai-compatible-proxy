@@ -13,6 +13,8 @@ lm-studio:
   url: "http://localhost:1234"
   api-key: "lmstudio"
   timeout: 600s
+  exact-model-ids: false      # false = resolve near-miss model names (repo name, display
+                              # name, name:latest) to the LM Studio id; true = forward as-is
   wol:
     enabled: true
     mac-address: "00:00:00:00:00:00"
@@ -37,3 +39,7 @@ scheduler:
     - /v1/chat/completions
     - /v1/completions
     - /v1/responses
+    - /v1/messages            # Anthropic-compatible Messages API (LM Studio 0.4.1+)
+    - /api/v1/chat            # LM Studio native chat (0.4.0+)
+    - /api/chat               # Ollama emulation (NDJSON: never heartbeated)
+    - /api/generate

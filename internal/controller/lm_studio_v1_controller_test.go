@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -49,6 +50,10 @@ func (stub *stubLMStudioService) FetchAndSaveModels(ctx context.Context) *except
 
 func (stub *stubLMStudioService) ProxyRequestStreaming(ctx context.Context, ginCtx *gin.Context, method string, path string, requestBody []byte, headers http.Header) error {
 	return nil
+}
+
+func (stub *stubLMStudioService) DoUpstreamRequest(ctx context.Context, method string, path string, body []byte) (*http.Response, error) {
+	return nil, errors.New("upstream asleep")
 }
 
 func TestV1ListModelsServesStoreWhenUpstreamUnreachable(t *testing.T) {

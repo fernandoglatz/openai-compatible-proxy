@@ -48,7 +48,10 @@ type Config struct {
 		URL     string        `yaml:"url"`
 		APIKey  string        `yaml:"api-key"`
 		Timeout time.Duration `yaml:"timeout"`
-		WOL     struct {
+		// ExactModelIDs turns off model-name resolution, forwarding every requested
+		// model verbatim. Off by default: names are resolved (see modelmatch).
+		ExactModelIDs bool `yaml:"exact-model-ids"`
+		WOL           struct {
 			Enabled          bool          `yaml:"enabled"`
 			MacAddress       string        `yaml:"mac-address"`
 			BroadcastAddress string        `yaml:"broadcast-address"`

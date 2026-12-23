@@ -206,3 +206,84 @@ func TestIsCleanRequestPath(t *testing.T) {
 		})
 	}
 }
+
+// setupAnthropicAuthEngine guards an Anthropic-style /v1/messages route, which the
+// Anthropic SDK and Claude Code call with x-api-key instead of a Bearer token.
+func setupAnthropicAuthEngine(apiKeys []string) *gin.Engine {
+	engine := setupAuthEngine(apiKeys)
+	engine.POST("/v1/messages", func(ginCtx *gin.Context) {
+		ginCtx.String(http.StatusOK, "reached handler")
+	})
+	return engine
+}
+
+func doAnthropicRequest(engine *gin.Engine, apiKey string, authorization string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader("{}"))
+	if apiKey != "" {
+		req.Header.Set("x-api-key", apiKey)
+	}
+	if authorization != "" {
+		req.Header.Set("Authorization", authorization)
+	}
+
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, req)
+
+	return recorder
+}
+
+func TestAuthenticationMiddlewareAcceptsXAPIKey(t *testing.T) {
+	engine := setupAnthropicAuthEngine([]string{"token-one", "token-two"})
+
+	tests := []struct {
+		name          string
+		apiKey        string
+		authorization string
+		expected      int
+	}{
+		{"configured x-api-key", "token-two", "", http.StatusOK},
+		{"x-api-key with whitespace", " token-one ", "", http.StatusOK},
+		{"unknown x-api-key", "token-unknown", "", http.StatusUnauthorized},
+		{"bearer still accepted", "", "Bearer token-one", http.StatusOK},
+		{"valid bearer wins over bad x-api-key", "token-unknown", "Bearer token-one", http.StatusOK},
+		{"valid x-api-key wins over bad bearer", "token-one", "Bearer token-unknown", http.StatusOK},
+		{"neither header", "", "", http.StatusUnauthorized},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := doAnthropicRequest(engine, test.apiKey, test.authorization)
+			if recorder.Code != test.expected {
+				t.Errorf("got status %d, want %d", recorder.Code, test.expected)
+			}
+		})
+	}
+}
+
+// Anthropic clients parse {"type":"error","error":{...}}; an OpenAI-shaped body would
+// surface as an opaque decode failure instead of an authentication error.
+func TestAuthenticationMiddlewareRejectionIsAnthropicFormattedOnMessages(t *testing.T) {
+	engine := setupAnthropicAuthEngine([]string{"token-one"})
+	recorder := doAnthropicRequest(engine, "nope", "")
+
+	var body struct {
+		Type  string `json:"type"`
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatalf("failed to decode error response: %v", err)
+	}
+
+	if body.Type != "error" {
+		t.Errorf("got top-level type %q, want %q", body.Type, "error")
+	}
+	if body.Error.Type != "authentication_error" {
+		t.Errorf("got error type %q, want %q", body.Error.Type, "authentication_error")
+	}
+	if body.Error.Message == "" {
+		t.Error("error message is empty")
+	}
+}

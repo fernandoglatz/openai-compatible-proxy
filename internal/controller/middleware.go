@@ -203,26 +203,55 @@ func AuthenticationMiddleware(ctx context.Context) gin.HandlerFunc {
 	log.Info(ctx).Msg(fmt.Sprintf("Authentication enabled with %d configured token(s)", len(apiKeys)))
 
 	return func(ginCtx *gin.Context) {
-		token := extractBearerToken(ginCtx.Request.Header.Get(constants.AUTHORIZATION))
+		header := ginCtx.Request.Header
+		bearerToken := extractBearerToken(header.Get(constants.AUTHORIZATION))
+		// Anthropic clients (the SDK, Claude Code with ANTHROPIC_API_KEY) authenticate
+		// with x-api-key rather than a Bearer token; either one may carry a valid key.
+		apiKeyToken := strings.TrimSpace(header.Get(constants.X_API_KEY))
 
-		if !isTokenAuthorized(token, apiKeys) {
+		authorizedByBearer := isTokenAuthorized(bearerToken, apiKeys)
+		authorizedByAPIKey := isTokenAuthorized(apiKeyToken, apiKeys)
+
+		if !authorizedByBearer && !authorizedByAPIKey {
 			ctx := GetContext(ginCtx)
 			request := ginCtx.Request
 
 			log.Warn(ctx).Msg("[" + request.Method + "] " + request.URL.Path + " - rejected, missing or invalid token")
 
-			ginCtx.AbortWithStatusJSON(http.StatusUnauthorized, response.OpenAIErrorResponse{
-				Error: response.OpenAIError{
-					Message: "Incorrect API key provided.",
-					Type:    "invalid_request_error",
-					Code:    "invalid_api_key",
-				},
-			})
+			ginCtx.AbortWithStatusJSON(http.StatusUnauthorized, unauthorizedBody(request.URL.Path))
 			return
 		}
 
 		ginCtx.Next()
 	}
+}
+
+// unauthorizedBody shapes the 401 body after the API family the caller speaks, so the
+// client's SDK reports an authentication error instead of failing to decode it.
+func unauthorizedBody(path string) any {
+	if isAnthropicMessagesPath(path) {
+		return response.AnthropicErrorResponse{
+			Type: "error",
+			Error: response.AnthropicError{
+				Type:    "authentication_error",
+				Message: "invalid x-api-key",
+			},
+		}
+	}
+
+	return response.OpenAIErrorResponse{
+		Error: response.OpenAIError{
+			Message: "Incorrect API key provided.",
+			Type:    "invalid_request_error",
+			Code:    "invalid_api_key",
+		},
+	}
+}
+
+// isAnthropicMessagesPath reports whether path is the Anthropic-compatible Messages
+// API (POST /v1/messages and its /v1/messages/count_tokens sub-route).
+func isAnthropicMessagesPath(path string) bool {
+	return strings.HasSuffix(path, "/v1/messages") || strings.Contains(path, "/v1/messages/")
 }
 
 func extractBearerToken(header string) string {

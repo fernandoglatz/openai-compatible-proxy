@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"sync"
 	"time"
@@ -29,9 +30,10 @@ type heartbeatWriter struct {
 	gin.ResponseWriter
 
 	mu             sync.Mutex
-	committed      bool // heartbeat has written the SSE headers
-	bodyStarted    bool // the handler has written real bytes; heartbeats must stop
-	intendedStatus int  // status the handler set after the heartbeat committed
+	committed      bool         // heartbeat has written the SSE headers
+	bodyStarted    bool         // the handler has written real bytes; heartbeats must stop
+	intendedStatus int          // status the handler set after the heartbeat committed
+	errorBody      bytes.Buffer // error body held back after the commit, see finish
 }
 
 // ping emits one heartbeat, opening the SSE stream on first use. It reports whether
@@ -107,6 +109,9 @@ func (w *heartbeatWriter) Write(b []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.bodyStarted = true
+	if w.holdsErrorBody() {
+		return w.errorBody.Write(b)
+	}
 	return w.ResponseWriter.Write(b)
 }
 
@@ -114,7 +119,38 @@ func (w *heartbeatWriter) WriteString(s string) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.bodyStarted = true
+	if w.holdsErrorBody() {
+		return w.errorBody.WriteString(s)
+	}
 	return w.ResponseWriter.WriteString(s)
+}
+
+// holdsErrorBody reports whether the handler is writing an error body that can no
+// longer travel with its status: a heartbeat already committed 200 and SSE headers,
+// and a plain JSON error inside an SSE stream is discarded by every client parser.
+// Such a body is held back and re-emitted as an SSE error event by finish. The caller
+// holds mu.
+func (w *heartbeatWriter) holdsErrorBody() bool {
+	return w.committed && w.intendedStatus >= 400
+}
+
+// finish delivers a held-back error body as an SSE error event in the dialect of the
+// API at path, so the client reports the failure instead of an empty answer. It is a
+// no-op unless a heartbeat committed the response before the handler set an error
+// status. Call it once the handler has returned.
+func (w *heartbeatWriter) finish(path string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if !w.holdsErrorBody() {
+		return
+	}
+
+	event := sseErrorEvent(path, w.intendedStatus, w.errorBody.Bytes())
+	w.errorBody.Reset()
+	if _, err := w.ResponseWriter.WriteString(event); err == nil {
+		w.ResponseWriter.Flush()
+	}
 }
 
 // WriteHeader records the handler's status and forwards it only if no heartbeat has

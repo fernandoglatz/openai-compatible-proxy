@@ -14,6 +14,7 @@ const (
 
 	AUTHORIZATION string = "Authorization"
 	BEARER_PREFIX string = "Bearer "
+	X_API_KEY     string = "X-Api-Key"
 	CONTENT_TYPE  string = "Content-Type"
 
 	ZERO = 0

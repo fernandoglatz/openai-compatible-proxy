@@ -19,6 +19,72 @@ const docTemplate = `{
     "host": "{{.Host}}",
     "basePath": "{{.BasePath}}",
     "paths": {
+        "/api/chat": {
+            "post": {
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/x-ndjson"
+                ],
+                "tags": [
+                    "ollama"
+                ],
+                "summary": "Chat with a model (Ollama API), translated to LM Studio's chat/completions",
+                "parameters": [
+                    {
+                        "description": "Ollama chat request",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/ollama.ChatRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/ollama.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/generate": {
+            "post": {
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/x-ndjson"
+                ],
+                "tags": [
+                    "ollama"
+                ],
+                "summary": "Generate a completion (Ollama API), translated to LM Studio",
+                "parameters": [
+                    {
+                        "description": "Ollama generate request",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/ollama.GenerateRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/ollama.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/api/show": {
             "post": {
                 "consumes": [
@@ -208,6 +274,203 @@ const docTemplate = `{
         }
     },
     "definitions": {
+        "ollama.ChatRequest": {
+            "type": "object",
+            "properties": {
+                "format": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "messages": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/ollama.Message"
+                    }
+                },
+                "model": {
+                    "type": "string"
+                },
+                "options": {
+                    "$ref": "#/definitions/ollama.Options"
+                },
+                "stream": {
+                    "type": "boolean"
+                },
+                "tools": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                }
+            }
+        },
+        "ollama.GenerateRequest": {
+            "type": "object",
+            "properties": {
+                "format": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "images": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "model": {
+                    "type": "string"
+                },
+                "options": {
+                    "$ref": "#/definitions/ollama.Options"
+                },
+                "prompt": {
+                    "type": "string"
+                },
+                "raw": {
+                    "type": "boolean"
+                },
+                "stream": {
+                    "type": "boolean"
+                },
+                "system": {
+                    "type": "string"
+                }
+            }
+        },
+        "ollama.Message": {
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string"
+                },
+                "images": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "role": {
+                    "type": "string"
+                },
+                "thinking": {
+                    "type": "string"
+                },
+                "tool_call_id": {
+                    "type": "string"
+                },
+                "tool_calls": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/ollama.ToolCall"
+                    }
+                },
+                "tool_name": {
+                    "type": "string"
+                }
+            }
+        },
+        "ollama.Options": {
+            "type": "object",
+            "additionalProperties": {
+                "type": "array",
+                "items": {
+                    "type": "integer"
+                }
+            }
+        },
+        "ollama.Response": {
+            "type": "object",
+            "properties": {
+                "created_at": {
+                    "type": "string"
+                },
+                "done": {
+                    "type": "boolean"
+                },
+                "done_reason": {
+                    "type": "string"
+                },
+                "eval_count": {
+                    "type": "integer"
+                },
+                "eval_duration": {
+                    "type": "integer"
+                },
+                "load_duration": {
+                    "type": "integer"
+                },
+                "message": {
+                    "$ref": "#/definitions/ollama.ResponseMessage"
+                },
+                "model": {
+                    "type": "string"
+                },
+                "prompt_eval_count": {
+                    "type": "integer"
+                },
+                "prompt_eval_duration": {
+                    "type": "integer"
+                },
+                "response": {
+                    "type": "string"
+                },
+                "thinking": {
+                    "type": "string"
+                },
+                "total_duration": {
+                    "type": "integer"
+                }
+            }
+        },
+        "ollama.ResponseMessage": {
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string"
+                },
+                "role": {
+                    "type": "string"
+                },
+                "thinking": {
+                    "type": "string"
+                },
+                "tool_calls": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/ollama.ToolCall"
+                    }
+                }
+            }
+        },
+        "ollama.ToolCall": {
+            "type": "object",
+            "properties": {
+                "function": {
+                    "$ref": "#/definitions/ollama.ToolCallFunction"
+                },
+                "id": {
+                    "type": "string"
+                }
+            }
+        },
+        "ollama.ToolCallFunction": {
+            "type": "object",
+            "properties": {
+                "arguments": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "name": {
+                    "type": "string"
+                }
+            }
+        },
         "request.OllamaShowRequest": {
             "type": "object",
             "required": [

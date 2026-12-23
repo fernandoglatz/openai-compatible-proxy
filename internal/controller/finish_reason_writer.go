@@ -33,8 +33,10 @@ func (w *finishReasonWriter) capture(b []byte) {
 
 // done reports whether the session's turn completed, so a waiting session may
 // take over immediately. True when the upstream returned an error status (error
-// bodies carry no finish_reason), when the chat/completions finish_reason is
-// terminal, or when a Responses-API terminal signal is present.
+// bodies carry no finish_reason), or when the response carries the terminal signal
+// of the API it speaks: a chat/completions finish_reason, a Responses-API terminal
+// event, an Anthropic stop_reason, LM Studio's native chat.end, or Ollama's final
+// "done":true chunk.
 func (w *finishReasonWriter) done() bool {
 	if w.Status() >= 400 {
 		return true
@@ -42,5 +44,8 @@ func (w *finishReasonWriter) done() bool {
 	if isSessionDone(lastFinishReason(w.tail)) {
 		return true
 	}
-	return isResponsesDone(w.tail)
+	return isResponsesDone(w.tail) ||
+		isAnthropicDone(w.tail) ||
+		isNativeChatDone(w.tail) ||
+		isOllamaDone(w.tail)
 }

@@ -63,6 +63,20 @@ func isGatedPath(path string, gated []string) bool {
 	return false
 }
 
+// ndjsonPaths are the gated endpoints that stream newline-delimited JSON instead of
+// SSE (the Ollama emulation). Their clients unmarshal every line, so an SSE comment
+// heartbeat would break the stream: these are never heartbeated.
+var ndjsonPaths = []string{"/api/chat", "/api/generate"}
+
+func isNDJSONPath(path string) bool {
+	for _, p := range ndjsonPaths {
+		if strings.HasSuffix(path, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // SchedulerMiddleware serializes gated generation requests through sched. When the
 // scheduler is disabled or the path is not gated, it forwards unchanged.
 func SchedulerMiddleware(sched *scheduler.Scheduler, cfg config.SchedulerConfig) gin.HandlerFunc {
@@ -77,7 +91,7 @@ func SchedulerMiddleware(sched *scheduler.Scheduler, cfg config.SchedulerConfig)
 
 		// Start before Acquire: the silence that trips intermediaries begins the moment
 		// the request queues, and continues until the upstream's first byte.
-		if cfg.HeartbeatInterval > 0 && isStreamingRequest(ginCtx) {
+		if cfg.HeartbeatInterval > 0 && !isNDJSONPath(ginCtx.Request.URL.Path) && isStreamingRequest(ginCtx) {
 			// A heartbeat commits the response headers before the upstream's are known,
 			// so the upstream's Content-Encoding would be dropped while its compressed
 			// body is still forwarded verbatim - the client would read gzip as text.
@@ -88,7 +102,14 @@ func SchedulerMiddleware(sched *scheduler.Scheduler, cfg config.SchedulerConfig)
 
 			heartbeat := &heartbeatWriter{ResponseWriter: ginCtx.Writer}
 			ginCtx.Writer = heartbeat
-			defer startHeartbeat(ginCtx.Request.Context(), heartbeat, cfg.HeartbeatAfter, cfg.HeartbeatInterval)()
+			stopHeartbeat := startHeartbeat(ginCtx.Request.Context(), heartbeat, cfg.HeartbeatAfter, cfg.HeartbeatInterval)
+			path := ginCtx.Request.URL.Path
+			// Deferred, so it runs after the handler and the slot release: stop the pings,
+			// then deliver an error the committed 200 would otherwise have swallowed.
+			defer func() {
+				stopHeartbeat()
+				heartbeat.finish(path)
+			}()
 		}
 
 		release, err := sched.Acquire(ginCtx.Request.Context(), key)

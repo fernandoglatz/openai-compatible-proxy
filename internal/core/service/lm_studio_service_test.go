@@ -1,9 +1,11 @@
 package service
 
 import (
+	"context"
 	"fernandoglatz/openai-compatible-proxy/internal/core/model/dto"
 	"fernandoglatz/openai-compatible-proxy/internal/infrastructure/api"
 	"fernandoglatz/openai-compatible-proxy/internal/infrastructure/config"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -176,5 +178,107 @@ func TestConvertToInternalModelV0PathLeavesV1MetadataEmpty(t *testing.T) {
 	}
 	if len(model.Capabilities) != 0 || len(model.LoadedInstanceIDs) != 0 {
 		t.Errorf("v1 slices are non-empty on the v0 path: %+v", model)
+	}
+}
+
+// Anthropic clients send the proxy token as x-api-key. Forwarding it would hand a
+// proxy credential to LM Studio, and LM Studio (which accepts x-api-key on
+// /v1/messages) could reject the request for carrying a key it does not know.
+func TestProxyDropsClientXAPIKey(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	var upstreamAPIKey, upstreamAuthorization, upstreamVersion string
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		upstreamAPIKey = req.Header.Get("X-Api-Key")
+		upstreamAuthorization = req.Header.Get("Authorization")
+		upstreamVersion = req.Header.Get("Anthropic-Version")
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	config.ApplicationConfig.LMStudio.URL = upstream.URL
+	config.ApplicationConfig.LMStudio.APIKey = "lm-studio-key"
+
+	service := NewLMStudioService(api.NewLMStudioAPI(), nil)
+
+	recorder := httptest.NewRecorder()
+	ginCtx, _ := gin.CreateTestContext(recorder)
+	ginCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+	headers := http.Header{}
+	headers.Set("x-api-key", "client-proxy-token")
+	headers.Set("anthropic-version", "2023-06-01")
+
+	err := service.ProxyRequestStreaming(ginCtx.Request.Context(), ginCtx, http.MethodPost, "/v1/messages", []byte("{}"), headers)
+	if err != nil {
+		t.Fatalf("ProxyRequestStreaming returned error: %v", err)
+	}
+
+	if upstreamAPIKey != "" {
+		t.Errorf("upstream got x-api-key %q, want it dropped", upstreamAPIKey)
+	}
+	if want := "Bearer lm-studio-key"; upstreamAuthorization != want {
+		t.Errorf("upstream got Authorization %q, want %q", upstreamAuthorization, want)
+	}
+	if upstreamVersion != "2023-06-01" {
+		t.Errorf("upstream got anthropic-version %q, want it forwarded", upstreamVersion)
+	}
+}
+
+// The Ollama translation sends its own body upstream and reads the response itself,
+// so it needs a raw call that still carries LM Studio's key.
+func TestDoUpstreamRequestSendsBodyWithLMStudioAuth(t *testing.T) {
+	var gotMethod, gotPath, gotAuthorization, gotContentType, gotBody string
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		gotMethod, gotPath = req.Method, req.URL.Path
+		gotAuthorization = req.Header.Get("Authorization")
+		gotContentType = req.Header.Get("Content-Type")
+		body, _ := io.ReadAll(req.Body)
+		gotBody = string(body)
+		writer.WriteHeader(http.StatusTeapot)
+		writer.Write([]byte("upstream says hi"))
+	}))
+	defer upstream.Close()
+
+	config.ApplicationConfig.LMStudio.URL = upstream.URL
+	config.ApplicationConfig.LMStudio.APIKey = "lm-studio-key"
+
+	service := NewLMStudioService(api.NewLMStudioAPI(), nil)
+	resp, err := service.DoUpstreamRequest(context.Background(), http.MethodPost, "/v1/chat/completions", []byte(`{"model":"m"}`))
+	if err != nil {
+		t.Fatalf("DoUpstreamRequest: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if gotMethod != http.MethodPost || gotPath != "/v1/chat/completions" {
+		t.Errorf("upstream got %s %s", gotMethod, gotPath)
+	}
+	if gotAuthorization != "Bearer lm-studio-key" {
+		t.Errorf("upstream got Authorization %q", gotAuthorization)
+	}
+	if gotContentType != "application/json" {
+		t.Errorf("upstream got Content-Type %q", gotContentType)
+	}
+	if gotBody != `{"model":"m"}` {
+		t.Errorf("upstream got body %q", gotBody)
+	}
+
+	// The response is handed back untouched, error statuses included.
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusTeapot || string(body) != "upstream says hi" {
+		t.Errorf("got %d %q, want the upstream response as-is", resp.StatusCode, body)
+	}
+}
+
+func TestDoUpstreamRequestReturnsConnectionError(t *testing.T) {
+	upstream := httptest.NewServer(http.NotFoundHandler())
+	config.ApplicationConfig.LMStudio.URL = upstream.URL
+	config.ApplicationConfig.LMStudio.WOL.Enabled = false
+	upstream.Close()
+
+	service := NewLMStudioService(api.NewLMStudioAPI(), nil)
+	if resp, err := service.DoUpstreamRequest(context.Background(), http.MethodPost, "/v1/chat/completions", nil); err == nil {
+		resp.Body.Close()
+		t.Error("DoUpstreamRequest returned no error with nothing listening")
 	}
 }

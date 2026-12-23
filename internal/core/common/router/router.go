@@ -39,6 +39,11 @@ func Setup(ctx context.Context, engine *gin.Engine) {
 	// configured-token count, so calling it per group would repeat that line on startup.
 	authenticationMiddleware := controller.AuthenticationMiddleware(ctx)
 
+	// Rewrites a near-miss model name (repo name, display name, name:latest) to the
+	// LM Studio id it unambiguously means, from the stored models. Runs after
+	// authentication, so unauthenticated callers never touch the database.
+	modelResolverMiddleware := controller.ModelResolverMiddleware(modelService, !config.ApplicationConfig.LMStudio.ExactModelIDs)
+
 	// Built once and shared: one scheduler instance owns the serialization state for
 	// every gated generation endpoint. Default the grace window if unset.
 	schedulerCfg := config.ApplicationConfig.Scheduler
@@ -51,6 +56,7 @@ func Setup(ctx context.Context, engine *gin.Engine) {
 	// OpenAI routes - authenticated, use middleware to handle /v1/models specifically before proxy
 	routerV1 := router.Group("/v1")
 	routerV1.Use(authenticationMiddleware)
+	routerV1.Use(modelResolverMiddleware)
 	routerV1.Use(func(c *gin.Context) {
 		// Handle /v1/models specifically
 		if c.Request.URL.Path == "/v1/models" && c.Request.Method == "GET" {
@@ -69,6 +75,10 @@ func Setup(ctx context.Context, engine *gin.Engine) {
 	routerAPI.GET("/tags", ollamaController.GetTags)
 	routerAPI.POST("/show", ollamaController.Show)
 	routerAPI.GET("/version", ollamaController.GetVersion)
+	// Generation routes run the model on the LM Studio host, so unlike the read-only
+	// routes above they are authenticated, and serialized like every other generation.
+	routerAPI.POST("/chat", authenticationMiddleware, modelResolverMiddleware, schedulerMiddleware, ollamaController.Chat)
+	routerAPI.POST("/generate", authenticationMiddleware, modelResolverMiddleware, schedulerMiddleware, ollamaController.Generate)
 
 	// LM Studio API routes - use middleware to handle specific routes before proxy
 	routerAPIV0 := routerAPI.Group("/v0")
@@ -98,6 +108,7 @@ func Setup(ctx context.Context, engine *gin.Engine) {
 	// unlike v0, this namespace exposes mutating endpoints (load, unload, download).
 	routerAPIV1 := routerAPI.Group("/v1")
 	routerAPIV1.Use(authenticationMiddleware)
+	routerAPIV1.Use(modelResolverMiddleware)
 	routerAPIV1.Use(interceptGet("/api/v1/models", lmStudioV1Controller.ListModels))
 	routerAPIV1.Use(schedulerMiddleware)
 	// Proxy catches chat, models/load, models/unload, models/download, models/download/status

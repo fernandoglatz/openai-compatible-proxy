@@ -4,17 +4,20 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/fernandoglatz/openai-compatible-proxy)](go.mod)
 
-A smart proxy service that provides unified API access to [LM Studio](https://lmstudio.ai/) through multiple API formats: OpenAI, Ollama, and LM Studio native. Built with energy efficiency in mind, featuring automatic Wake-on-LAN for sleeping hosts.
+A smart proxy service that provides unified API access to [LM Studio](https://lmstudio.ai/) through multiple API formats: OpenAI, Anthropic, Ollama, and LM Studio native. Built with energy efficiency in mind, featuring automatic Wake-on-LAN for sleeping hosts.
 
 ## ✨ Features
 
-- 🔄 **Multi-API Support**: Translate between OpenAI, Ollama, and LM Studio API formats
+- 🔄 **Multi-API Support**: Translate between OpenAI, Anthropic, Ollama, and LM Studio API formats
+- 🤖 **Anthropic-Compatible**: Proxies LM Studio's `/v1/messages` (0.4.1+), so Claude Code and the Anthropic SDK can use local models
+- 🦙 **Ollama Chat & Generate**: `/api/chat` and `/api/generate` translated to LM Studio, with streaming, tools, images and structured output
 - 🌊 **Streaming Support**: Efficient token streaming for real-time LLM responses
 - 🔌 **Wake-on-LAN**: Automatically wake sleeping LM Studio hosts on-demand
 - 💾 **Model Caching**: Model metadata persisted in an embedded SQLite file — no database server to run
 - 📚 **Swagger Documentation**: Interactive API documentation at `/swagger-ui/`
 - 🐳 **Docker Support**: Multi-platform images (amd64/arm64) with Docker Compose
 - 🔒 **Token Authentication**: Multiple revocable Bearer tokens guarding the OpenAI API
+- 🎯 **Model Name Resolution**: A repo name, display name or `name:latest` is rewritten to the LM Studio id it means, so clients don't hit "No models loaded"
 - 🚦 **Sticky-Session Scheduler**: Serialize generation requests so the local model keeps one agent's context warm, switching sessions only after an idle window or a completed turn
 
 ## 🚀 Quick Start
@@ -67,13 +70,21 @@ scheduler:
     - /v1/chat/completions
     - /v1/completions
     - /v1/responses
+    - /v1/messages         # Anthropic Messages API
+    - /api/v1/chat         # LM Studio native chat
+    - /api/chat            # Ollama emulation
+    - /api/generate
 ```
 
 Sessions are identified by the `X-Session-Id` request header (sent by opencode). A
 waiting session takes over only after the active session finishes a turn (`stop`) or
 stays idle past `idle-timeout`; a turn ending in `tool_calls` holds the slot so the
-agent can continue after running its tool. Error responses and completed
-Responses-API turns also release the slot immediately.
+agent can continue after running its tool. Each API's equivalent is honored: an
+Anthropic `stop_reason` of `end_turn`/`max_tokens` releases the slot while `tool_use`
+holds it, Ollama's final `"done": true` chunk releases it unless it carries tool calls,
+and LM Studio's native `/api/v1/chat` (which runs its tools server-side) releases it on
+`chat.end`. Error responses and completed Responses-API turns also release the slot
+immediately.
 
 Requests wait in a FIFO queue while another session holds the slot. If a waiting
 client disconnects, its request is dropped from the queue, so a freed slot is
@@ -97,7 +108,8 @@ scheduler:
 ```
 
 Heartbeats apply only to `"stream": true` requests, since bytes cannot be injected
-into a single JSON body. `heartbeat-after` keeps the fast path untouched: a request
+into a single JSON body. The Ollama routes are never heartbeated: they stream NDJSON,
+and Ollama clients fail on any line that is not a JSON object. `heartbeat-after` keeps the fast path untouched: a request
 that never stalls is never heartbeated and reports its true HTTP status. Once a
 heartbeat is sent the response is committed as `200`, so a later upstream error is
 reported in-band rather than as a status code — the scheduler still reads the intended
@@ -145,8 +157,47 @@ curl http://localhost:8080/v1/chat/completions \
   }'
 ```
 
-### Ollama API
+### Anthropic-compatible API (LM Studio 0.4.1+)
+
+`POST /v1/messages` is forwarded to LM Studio. Authenticate with `x-api-key` (what the
+Anthropic SDK sends) or a Bearer token; rejections use the Anthropic error shape.
+
 ```bash
+curl http://localhost:8080/v1/messages \
+  -H "x-api-key: sk-my-first-token" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "your-model", "max_tokens": 256, "messages": [{"role": "user", "content": "Hello!"}]}'
+```
+
+To run Claude Code on a local model through the proxy:
+
+```bash
+ANTHROPIC_BASE_URL=http://localhost:8080 ANTHROPIC_API_KEY=sk-my-first-token claude --model your-model
+```
+
+### Ollama API
+
+`/api/chat` and `/api/generate` are translated to LM Studio's chat/completions (or
+`/v1/completions` for `"raw": true`) and answered in Ollama's NDJSON format; send
+`"stream": false` for a single JSON object. Supported: `options` (`temperature`,
+`top_p`, `top_k`, `min_p`, `num_predict`, `stop`, `seed`, penalties), `images`, `tools`
+and `tool_calls`, `format` (`"json"` or a JSON schema), and thinking output. `num_ctx`
+is ignored, since LM Studio fixes the context length when it loads a model. A generate
+call with an empty prompt (Ollama's "load model") is answered immediately. These two
+routes are authenticated; the read-only Ollama routes are not.
+
+```bash
+# Chat (streams NDJSON)
+curl http://localhost:8080/api/chat \
+  -H "Authorization: Bearer sk-my-first-token" \
+  -d '{"model": "your-model", "messages": [{"role": "user", "content": "Hello!"}]}'
+
+# Generate, single JSON response
+curl http://localhost:8080/api/generate \
+  -H "Authorization: Bearer sk-my-first-token" \
+  -d '{"model": "your-model", "prompt": "Why is the sky blue?", "stream": false}'
+
 # List models
 curl http://localhost:8080/api/tags
 
@@ -187,7 +238,7 @@ curl http://localhost:8080/api/v1/models/load \
 curl http://localhost:8080/api/v1/chat \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"model": "google/gemma-4-26b-a4b", "messages": [{"role": "user", "content": "Hi"}]}'
+  -d '{"model": "google/gemma-4-26b-a4b", "input": "Hi"}'
 ```
 
 ## ⚙️ Configuration
@@ -210,6 +261,7 @@ lm-studio:
   url: "http://localhost:1234"
   api-key: ""    # Single token sent upstream to LM Studio
   timeout: 600s  # Long timeout for LLM generation
+  exact-model-ids: false   # true disables model name resolution
   wol:
     enabled: true
     mac-address: "00:00:00:00:00:00"
@@ -222,6 +274,32 @@ log:
   format: TEXT  # TEXT or JSON
   colored: true
 ```
+
+### Model name resolution
+
+LM Studio loads a model on demand only for its exact id. Any other name gets
+`400 No models loaded`, which blames loading rather than the name. Names copied into
+clients by hand rarely match: a Hugging Face repo name
+(`Qwen3.8-27B-...-v1-NVFP4-GGUF`), a display name, or Ollama's `name:latest`.
+
+Before forwarding a generation request (`/v1/*`, `/api/v1/*`, `/api/chat`,
+`/api/generate`), the proxy rewrites its `"model"` to the LM Studio id it refers to.
+Model downloads (`/api/v1/models/download`) are exempt, because they name a model
+that isn't installed yet.
+It checks the models stored by the last sync, so this works while the host sleeps.
+Rules are tried strictest first:
+
+1. The exact id is forwarded untouched, byte for byte.
+2. A case-insensitive match on the id or the display name.
+3. A normalized match: lowercase, no publisher or path, no `:tag`, no file extension,
+   and no format or quantization words (`gguf`, `mlx`, `nvfp4`, `q4_k_m`, `bf16`...).
+4. A whole-token prefix: `qwen3.8-27b` resolves to the only model whose name starts
+   that way.
+
+A rule applies only when it points to exactly one model. An ambiguous or unknown name
+is forwarded unchanged, so LM Studio reports its own error. Each rewrite is logged
+(`Resolved model "..." to LM Studio id "..."`). Set `lm-studio.exact-model-ids: true`
+to turn this off.
 
 ## 🔐 Authentication
 
@@ -239,7 +317,8 @@ lm-studio:
 ```
 
 Clients authenticate with a standard OpenAI Bearer token, so any OpenAI SDK works
-unchanged by pointing `base_url` at the proxy and `api_key` at one of your tokens:
+unchanged by pointing `base_url` at the proxy and `api_key` at one of your tokens.
+Anthropic clients may send the token as `x-api-key` instead:
 
 ```bash
 curl http://localhost:8080/v1/models \
@@ -248,14 +327,15 @@ curl http://localhost:8080/v1/models \
 
 Behavior:
 
-- **Scope**: the `/v1/*` and `/api/v1/*` routes are authenticated. The Ollama routes
-  (`/api/tags`, `/api/show`, `/api/version`), the LM Studio legacy routes (`/api/v0/*`),
-  `/health`, and `/swagger-ui/` remain open.
+- **Scope**: the `/v1/*`, `/api/v1/*`, `/api/chat` and `/api/generate` routes are
+  authenticated. The read-only Ollama routes (`/api/tags`, `/api/show`, `/api/version`),
+  the LM Studio legacy routes (`/api/v0/*`), `/health`, and `/swagger-ui/` remain open.
 - **Empty `api-keys`**: authentication is disabled and a warning is logged at startup.
 - **Rejection**: a missing or unknown token gets `401` with an OpenAI-shaped error
-  body (`invalid_api_key`), which OpenAI SDK clients parse natively.
-- **Token isolation**: the caller's `Authorization` header is stripped before the
-  request is forwarded, and replaced with `lm-studio.api-key` when configured. Your
+  body (`invalid_api_key`), which OpenAI SDK clients parse natively. On `/v1/messages`
+  the body is Anthropic-shaped (`authentication_error`) instead.
+- **Token isolation**: the caller's `Authorization` and `x-api-key` headers are
+  stripped before the request is forwarded, and replaced with `lm-studio.api-key` when configured. Your
   proxy tokens are never exposed to LM Studio.
 
 ### Environment Variables
@@ -333,6 +413,12 @@ docker pull ghcr.io/fernandoglatz/openai-compatible-proxy:latest
 ```bash
 docker buildx build --platform linux/amd64,linux/arm64 -t openai-compatible-proxy:latest .
 ```
+
+### Healthcheck
+
+The image's `HEALTHCHECK` runs `/app/main healthcheck`, which reads `server.listening`
+and `server.context-path` from `conf/application.yml` and probes `/health` there. A
+non-default port, such as host networking on `8082`, is checked correctly.
 
 ## 🔐 Security Considerations
 

@@ -1,5 +1,134 @@
 basePath: /
 definitions:
+  ollama.ChatRequest:
+    properties:
+      format:
+        items:
+          type: integer
+        type: array
+      messages:
+        items:
+          $ref: '#/definitions/ollama.Message'
+        type: array
+      model:
+        type: string
+      options:
+        $ref: '#/definitions/ollama.Options'
+      stream:
+        type: boolean
+      tools:
+        items:
+          type: integer
+        type: array
+    type: object
+  ollama.GenerateRequest:
+    properties:
+      format:
+        items:
+          type: integer
+        type: array
+      images:
+        items:
+          type: string
+        type: array
+      model:
+        type: string
+      options:
+        $ref: '#/definitions/ollama.Options'
+      prompt:
+        type: string
+      raw:
+        type: boolean
+      stream:
+        type: boolean
+      system:
+        type: string
+    type: object
+  ollama.Message:
+    properties:
+      content:
+        type: string
+      images:
+        items:
+          type: string
+        type: array
+      role:
+        type: string
+      thinking:
+        type: string
+      tool_call_id:
+        type: string
+      tool_calls:
+        items:
+          $ref: '#/definitions/ollama.ToolCall'
+        type: array
+      tool_name:
+        type: string
+    type: object
+  ollama.Options:
+    additionalProperties:
+      items:
+        type: integer
+      type: array
+    type: object
+  ollama.Response:
+    properties:
+      created_at:
+        type: string
+      done:
+        type: boolean
+      done_reason:
+        type: string
+      eval_count:
+        type: integer
+      eval_duration:
+        type: integer
+      load_duration:
+        type: integer
+      message:
+        $ref: '#/definitions/ollama.ResponseMessage'
+      model:
+        type: string
+      prompt_eval_count:
+        type: integer
+      prompt_eval_duration:
+        type: integer
+      response:
+        type: string
+      thinking:
+        type: string
+      total_duration:
+        type: integer
+    type: object
+  ollama.ResponseMessage:
+    properties:
+      content:
+        type: string
+      role:
+        type: string
+      thinking:
+        type: string
+      tool_calls:
+        items:
+          $ref: '#/definitions/ollama.ToolCall'
+        type: array
+    type: object
+  ollama.ToolCall:
+    properties:
+      function:
+        $ref: '#/definitions/ollama.ToolCallFunction'
+      id:
+        type: string
+    type: object
+  ollama.ToolCallFunction:
+    properties:
+      arguments:
+        items:
+          type: integer
+        type: array
+      name:
+        type: string
+    type: object
   request.OllamaShowRequest:
     properties:
       model:
@@ -168,6 +297,48 @@ info:
   title: openai-compatible-proxy
   version: "1.0"
 paths:
+  /api/chat:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Ollama chat request
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/ollama.ChatRequest'
+      produces:
+      - application/x-ndjson
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/ollama.Response'
+      summary: Chat with a model (Ollama API), translated to LM Studio's chat/completions
+      tags:
+      - ollama
+  /api/generate:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Ollama generate request
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/ollama.GenerateRequest'
+      produces:
+      - application/x-ndjson
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/ollama.Response'
+      summary: Generate a completion (Ollama API), translated to LM Studio
+      tags:
+      - ollama
   /api/show:
     post:
       consumes:

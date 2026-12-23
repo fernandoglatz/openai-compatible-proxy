@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -52,5 +53,34 @@ scheduler:
 	}
 	if s.HeartbeatInterval != 10*time.Second {
 		t.Errorf("HeartbeatInterval = %v, want 10s", s.HeartbeatInterval)
+	}
+}
+
+// The shipped config is what new deployments copy: it must gate every generation
+// endpoint, or those requests bypass the scheduler and interleave with the active
+// session's context.
+func TestShippedConfigGatesEveryGenerationEndpoint(t *testing.T) {
+	data, err := os.ReadFile("../../../conf/application.yml")
+	if err != nil {
+		t.Fatalf("read shipped config: %v", err)
+	}
+
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		t.Fatalf("unmarshal shipped config: %v", err)
+	}
+
+	gated := map[string]bool{}
+	for _, path := range cfg.Scheduler.GatedPaths {
+		gated[path] = true
+	}
+
+	for _, want := range []string{
+		"/v1/chat/completions", "/v1/completions", "/v1/responses",
+		"/v1/messages", "/api/v1/chat", "/api/chat", "/api/generate",
+	} {
+		if !gated[want] {
+			t.Errorf("shipped gated-paths %v is missing %q", cfg.Scheduler.GatedPaths, want)
+		}
 	}
 }

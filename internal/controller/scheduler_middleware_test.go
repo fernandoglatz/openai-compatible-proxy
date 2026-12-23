@@ -553,3 +553,83 @@ func TestSchedulerMiddlewareSkipsHandlerForCanceledRequest(t *testing.T) {
 		t.Fatal("slot leaked: a live session could not acquire it")
 	}
 }
+
+// The gated-path list shipped in conf/application.yml must cover every generation
+// endpoint LM Studio and the Ollama emulation expose, or those requests bypass the
+// scheduler and interleave with the active session.
+func TestIsGatedPathCoversNewGenerationEndpoints(t *testing.T) {
+	gated := []string{
+		"/v1/chat/completions", "/v1/completions", "/v1/responses",
+		"/v1/messages", "/api/v1/chat", "/api/chat", "/api/generate",
+	}
+	yes := []string{"/v1/messages", "/api/v1/chat", "/api/chat", "/api/generate"}
+	no := []string{"/v1/messages/count_tokens", "/api/v1/models", "/api/tags", "/api/show"}
+	for _, p := range yes {
+		if !isGatedPath(p, gated) {
+			t.Errorf("isGatedPath(%q) = false, want true", p)
+		}
+	}
+	for _, p := range no {
+		if isGatedPath(p, gated) {
+			t.Errorf("isGatedPath(%q) = true, want false", p)
+		}
+	}
+}
+
+// Ollama streams NDJSON, not SSE: the official client unmarshals every line, so an SSE
+// comment line would fail the whole stream. Such paths must never be heartbeated.
+func TestSchedulerMiddlewareNoHeartbeatForOllamaNDJSON(t *testing.T) {
+	cfg := config.SchedulerConfig{
+		Enabled:           true,
+		GatedPaths:        []string{"/api/chat", "/api/generate"},
+		HeartbeatAfter:    10 * time.Millisecond,
+		HeartbeatInterval: 10 * time.Millisecond,
+	}
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(SchedulerMiddleware(scheduler.NewScheduler(10*time.Millisecond), cfg))
+	final := `{"done":true,"done_reason":"stop"}` + "\n"
+	handler := func(c *gin.Context) {
+		time.Sleep(60 * time.Millisecond)
+		c.String(http.StatusOK, final)
+	}
+	engine.POST("/api/chat", handler)
+	engine.POST("/api/generate", handler)
+
+	for _, path := range []string{"/api/chat", "/api/generate"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"m","stream":true}`))
+		req.Header.Set("X-Session-Id", "ses_ollama")
+		engine.ServeHTTP(rec, req)
+
+		if rec.Body.String() != final {
+			t.Errorf("%s body = %q, want the untouched NDJSON line", path, rec.Body.String())
+		}
+	}
+}
+
+// End to end: a request that waited long enough to be heartbeated and then failed
+// upstream must still tell the client what went wrong, as an SSE error event.
+func TestSchedulerMiddlewareReportsUpstreamErrorAfterHeartbeat(t *testing.T) {
+	cfg := config.SchedulerConfig{
+		Enabled:           true,
+		GatedPaths:        []string{"/v1/chat/completions"},
+		HeartbeatAfter:    10 * time.Millisecond,
+		HeartbeatInterval: 10 * time.Millisecond,
+	}
+	engine := heartbeatTestEngine(t, cfg, func(c *gin.Context) {
+		time.Sleep(60 * time.Millisecond)
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "No models loaded.", "type": "invalid_request_error"}})
+	})
+
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, streamingRequest("ses_err"))
+
+	body := rec.Body.String()
+	if !strings.HasPrefix(body, heartbeatComment) {
+		t.Fatalf("test precondition: no heartbeat was sent: %q", body)
+	}
+	if !strings.Contains(body, `data: {"error":{"message":"No models loaded."`) {
+		t.Errorf("error not delivered as an SSE data line: %q", body)
+	}
+}
