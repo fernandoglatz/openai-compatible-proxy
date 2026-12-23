@@ -6,10 +6,12 @@ import (
 	"fernandoglatz/openai-compatible-proxy/internal/infrastructure/api"
 	"fernandoglatz/openai-compatible-proxy/internal/infrastructure/config"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -280,5 +282,106 @@ func TestDoUpstreamRequestReturnsConnectionError(t *testing.T) {
 	if resp, err := service.DoUpstreamRequest(context.Background(), http.MethodPost, "/v1/chat/completions", nil); err == nil {
 		resp.Body.Close()
 		t.Error("DoUpstreamRequest returned no error with nothing listening")
+	}
+}
+
+// wolListener stands in for the LAN broadcast address: WakeOnLAN sends its magic
+// packet here, so a test can tell whether one was sent.
+func wolListener(t *testing.T) (*net.UDPConn, string) {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn, conn.LocalAddr().String()
+}
+
+func packetArrives(conn *net.UDPConn, within time.Duration) bool {
+	conn.SetReadDeadline(time.Now().Add(within))
+	buf := make([]byte, 256)
+	_, _, err := conn.ReadFromUDP(buf)
+	return err == nil
+}
+
+// configureAsleepHost points LM Studio at a closed port with WoL enabled, as when the
+// gaming PC is asleep.
+func configureAsleepHost(t *testing.T, broadcast string) {
+	t.Helper()
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+	config.ApplicationConfig.LMStudio.URL = closed.URL
+	config.ApplicationConfig.LMStudio.WOL.Enabled = true
+	config.ApplicationConfig.LMStudio.WOL.MacAddress = "3c:7c:3f:00:00:01"
+	config.ApplicationConfig.LMStudio.WOL.BroadcastAddress = broadcast
+	config.ApplicationConfig.LMStudio.WOL.MaxRetries = 1
+	config.ApplicationConfig.LMStudio.WOL.RetryWait = time.Millisecond
+	t.Cleanup(func() { config.ApplicationConfig.LMStudio.WOL.Enabled = false })
+}
+
+// Loading or unloading a model from the dashboard must never wake a sleeping host.
+func TestDoUpstreamRequestNoWakeNeverSendsWakeOnLAN(t *testing.T) {
+	conn, broadcast := wolListener(t)
+	configureAsleepHost(t, broadcast)
+	service := NewLMStudioService(api.NewLMStudioAPI(), nil)
+
+	resp, err := service.DoUpstreamRequestNoWake(context.Background(), http.MethodPost, "/api/v1/models/load", []byte(`{}`))
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("DoUpstreamRequestNoWake succeeded against a closed port")
+	}
+	if packetArrives(conn, 200*time.Millisecond) {
+		t.Error("a Wake-on-LAN packet was sent")
+	}
+
+	// Control: the waking variant does send one, so the listener really works.
+	if resp, err := service.DoUpstreamRequest(context.Background(), http.MethodPost, "/v1/chat/completions", []byte(`{}`)); err == nil {
+		resp.Body.Close()
+	}
+	if !packetArrives(conn, time.Second) {
+		t.Error("control: DoUpstreamRequest sent no Wake-on-LAN packet")
+	}
+}
+
+func TestDoUpstreamRequestNoWakeSendsAuthenticatedRequest(t *testing.T) {
+	var gotAuth, gotBody string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		body, _ := io.ReadAll(r.Body)
+		gotBody = string(body)
+	}))
+	defer upstream.Close()
+	config.ApplicationConfig.LMStudio.URL = upstream.URL
+	config.ApplicationConfig.LMStudio.APIKey = "lm-key"
+
+	service := NewLMStudioService(api.NewLMStudioAPI(), nil)
+	resp, err := service.DoUpstreamRequestNoWake(context.Background(), http.MethodPost, "/api/v1/models/unload", []byte(`{"instance_id":"x"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if gotAuth != "Bearer lm-key" || gotBody != `{"instance_id":"x"}` {
+		t.Errorf("upstream got auth %q body %q", gotAuth, gotBody)
+	}
+}
+
+func TestWakeHostSendsMagicPacket(t *testing.T) {
+	conn, broadcast := wolListener(t)
+	configureAsleepHost(t, broadcast)
+	service := NewLMStudioService(api.NewLMStudioAPI(), nil)
+
+	if err := service.WakeHost(context.Background()); err != nil {
+		t.Fatalf("WakeHost: %v", err)
+	}
+	if !packetArrives(conn, time.Second) {
+		t.Error("WakeHost sent no magic packet")
+	}
+}
+
+func TestWakeHostFailsWhenWakeOnLANDisabled(t *testing.T) {
+	config.ApplicationConfig.LMStudio.WOL.Enabled = false
+	service := NewLMStudioService(api.NewLMStudioAPI(), nil)
+	if err := service.WakeHost(context.Background()); err == nil {
+		t.Error("WakeHost succeeded with Wake-on-LAN disabled")
 	}
 }

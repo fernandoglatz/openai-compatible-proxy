@@ -43,3 +43,9 @@ scheduler:
     - /api/v1/chat            # LM Studio native chat (0.4.0+)
     - /api/chat               # Ollama emulation (NDJSON: never heartbeated)
     - /api/generate
+
+ui:                           # session dashboard at /ui/ - off while neither is set
+  password: ""                # enables a password login (for exposing a local install)
+  trusted-proxies: []         # IPs/CIDRs of a reverse proxy that authenticates users itself
+                              # (e.g. Traefik forward-auth); its user header is trusted
+  forwarded-user-header: X-Forwarded-User

@@ -1,17 +1,20 @@
 package controller
 
 import (
-	"bytes"
-	"encoding/json"
+	"context"
+	"errors"
 	"fmt"
-	"io"
+	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"fernandoglatz/openai-compatible-proxy/internal/core/common/utils/log"
+	"fernandoglatz/openai-compatible-proxy/internal/core/model/response"
 	"fernandoglatz/openai-compatible-proxy/internal/core/scheduler"
 	"fernandoglatz/openai-compatible-proxy/internal/infrastructure/config"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 const sessionIDHeader = "X-Session-Id"
@@ -28,27 +31,10 @@ func sessionKeyOf(ginCtx *gin.Context) string {
 
 // isStreamingRequest reports whether the caller asked for a streamed (SSE) response.
 // Only those may be heartbeated: an SSE comment is ignored by every compliant parser,
-// whereas injecting bytes into a single JSON body would corrupt it. The body is read in
-// full and restored, so the proxy controllers downstream still forward it verbatim.
+// whereas injecting bytes into a single JSON body would corrupt it. The body is
+// restored, so the proxy controllers downstream still forward it verbatim.
 func isStreamingRequest(ginCtx *gin.Context) bool {
-	if ginCtx.Request == nil || ginCtx.Request.Body == nil {
-		return false
-	}
-
-	body, err := io.ReadAll(ginCtx.Request.Body)
-	ginCtx.Request.Body.Close()
-	if err != nil {
-		return false
-	}
-	ginCtx.Request.Body = io.NopCloser(bytes.NewReader(body))
-
-	var payload struct {
-		Stream bool `json:"stream"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return false
-	}
-	return payload.Stream
+	return readRequestMeta(ginCtx).Stream
 }
 
 // isGatedPath reports whether path should pass through the scheduler. Matching is by
@@ -77,9 +63,11 @@ func isNDJSONPath(path string) bool {
 	return false
 }
 
-// SchedulerMiddleware serializes gated generation requests through sched. When the
-// scheduler is disabled or the path is not gated, it forwards unchanged.
-func SchedulerMiddleware(sched *scheduler.Scheduler, cfg config.SchedulerConfig) gin.HandlerFunc {
+// SchedulerMiddleware serializes gated generation requests through sched and, when
+// sessions is set, records each turn for the dashboard. Every gated request runs on
+// its own cancellable context, which is how the dashboard stops a generation. When
+// the scheduler is disabled or the path is not gated, it forwards unchanged.
+func SchedulerMiddleware(sched *scheduler.Scheduler, sessions *scheduler.SessionTracker, cfg config.SchedulerConfig) gin.HandlerFunc {
 	return func(ginCtx *gin.Context) {
 		if !cfg.Enabled || !isGatedPath(ginCtx.Request.URL.Path, cfg.GatedPaths) {
 			ginCtx.Next()
@@ -88,10 +76,12 @@ func SchedulerMiddleware(sched *scheduler.Scheduler, cfg config.SchedulerConfig)
 
 		ctx := GetContext(ginCtx)
 		key := sessionKeyOf(ginCtx)
+		path := ginCtx.Request.URL.Path
+		meta := readRequestMeta(ginCtx)
 
 		// Start before Acquire: the silence that trips intermediaries begins the moment
 		// the request queues, and continues until the upstream's first byte.
-		if cfg.HeartbeatInterval > 0 && !isNDJSONPath(ginCtx.Request.URL.Path) && isStreamingRequest(ginCtx) {
+		if cfg.HeartbeatInterval > 0 && !isNDJSONPath(path) && meta.Stream {
 			// A heartbeat commits the response headers before the upstream's are known,
 			// so the upstream's Content-Encoding would be dropped while its compressed
 			// body is still forwarded verbatim - the client would read gzip as text.
@@ -103,7 +93,6 @@ func SchedulerMiddleware(sched *scheduler.Scheduler, cfg config.SchedulerConfig)
 			heartbeat := &heartbeatWriter{ResponseWriter: ginCtx.Writer}
 			ginCtx.Writer = heartbeat
 			stopHeartbeat := startHeartbeat(ginCtx.Request.Context(), heartbeat, cfg.HeartbeatAfter, cfg.HeartbeatInterval)
-			path := ginCtx.Request.URL.Path
 			// Deferred, so it runs after the handler and the slot release: stop the pings,
 			// then deliver an error the committed 200 would otherwise have swallowed.
 			defer func() {
@@ -112,9 +101,42 @@ func SchedulerMiddleware(sched *scheduler.Scheduler, cfg config.SchedulerConfig)
 			}()
 		}
 
-		release, err := sched.Acquire(ginCtx.Request.Context(), key)
+		clientCtx := ginCtx.Request.Context()
+		requestCtx, cancel := context.WithCancelCause(clientCtx)
+		defer cancel(nil)
+
+		var stoppedByOperator atomic.Bool
+		request := scheduler.Request{
+			ID:      uuid.NewString(),
+			Key:     key,
+			Model:   meta.Model,
+			Path:    path,
+			Client:  truncatePreview(ginCtx.Request.UserAgent()),
+			Preview: meta.Preview,
+			Cancel: func() {
+				stoppedByOperator.Store(true)
+				cancel(scheduler.ErrStopped)
+			},
+		}
+		finished := func(outcome scheduler.Outcome) {
+			if sessions != nil {
+				sessions.Finished(key, outcome)
+			}
+		}
+		if sessions != nil {
+			sessions.Seen(request)
+		}
+
+		release, err := sched.AcquireRequest(requestCtx, request)
+		if errors.Is(err, scheduler.ErrCancelled) {
+			log.Info(ctx).Msg(fmt.Sprintf("Request of %s dropped from the dashboard", key))
+			finished(scheduler.OutcomeCancelled)
+			ginCtx.AbortWithStatusJSON(http.StatusServiceUnavailable, droppedRequestBody(path))
+			return
+		}
 		if err != nil {
 			log.Info(ctx).Msg(fmt.Sprintf("Scheduler wait canceled for %s: %v", key, err))
+			finished(scheduler.OutcomeClientLeft)
 			ginCtx.Abort()
 			return
 		}
@@ -124,17 +146,54 @@ func SchedulerMiddleware(sched *scheduler.Scheduler, cfg config.SchedulerConfig)
 		// ready, so success here does not mean anyone is still listening. Running the
 		// handler would burn a full generation on a departed client while the next
 		// session waits, so hand the slot straight back instead.
-		if err := ginCtx.Request.Context().Err(); err != nil {
+		if err := clientCtx.Err(); err != nil {
 			log.Info(ctx).Msg(fmt.Sprintf("Scheduler slot granted to departed client %s: %v", key, err))
 			release(true)
+			finished(scheduler.OutcomeClientLeft)
 			ginCtx.Abort()
 			return
 		}
 
+		ginCtx.Request = ginCtx.Request.WithContext(requestCtx)
 		writer := &finishReasonWriter{ResponseWriter: ginCtx.Writer}
 		ginCtx.Writer = writer
-		defer func() { release(writer.done()) }()
+		defer func() {
+			done := writer.done()
+			release(done || stoppedByOperator.Load())
+			finished(turnOutcome(stoppedByOperator.Load(), clientCtx.Err() != nil, writer.Status(), done))
+		}()
 
 		ginCtx.Next()
+	}
+}
+
+// turnOutcome classifies how a turn ended, for the dashboard.
+func turnOutcome(stoppedByOperator bool, clientLeft bool, status int, done bool) scheduler.Outcome {
+	switch {
+	case stoppedByOperator:
+		return scheduler.OutcomeCancelled
+	case clientLeft:
+		return scheduler.OutcomeClientLeft
+	case status >= http.StatusBadRequest:
+		return scheduler.OutcomeError
+	case done:
+		return scheduler.OutcomeCompleted
+	default:
+		return scheduler.OutcomeToolCall
+	}
+}
+
+// droppedRequestBody is the error answered to a request dropped while waiting, in the
+// shape the client of path parses: Anthropic on /v1/messages, Ollama's {"error": "..."}
+// on the NDJSON routes, OpenAI otherwise.
+func droppedRequestBody(path string) any {
+	message := scheduler.ErrCancelled.Error()
+	switch {
+	case isAnthropicMessagesPath(path):
+		return response.AnthropicErrorResponse{Type: "error", Error: response.AnthropicError{Type: "api_error", Message: message}}
+	case isNDJSONPath(path):
+		return gin.H{"error": message}
+	default:
+		return response.OpenAIErrorResponse{Error: response.OpenAIError{Message: message, Type: "server_error", Code: "cancelled"}}
 	}
 }

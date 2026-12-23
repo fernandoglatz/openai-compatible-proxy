@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LM Studio Proxy — Sessions</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>LM Studio Proxy</h1>
+    <div id="controls" class="controls" hidden>
+      <div id="host" class="pill">checking…</div>
+      <div class="spacer"></div>
+      <button id="pause" hidden>Pause</button>
+      <button id="resume" class="primary" hidden>Resume</button>
+      <button id="end-hold" hidden>End hold</button>
+      <button id="wake">Wake PC</button>
+      <button id="logout" class="link" hidden>Log out</button>
+    </div>
+  </header>
+
+  <div id="paused-banner" class="banner" hidden>Paused: new prompts wait in the queue until you resume.</div>
+  <div id="disabled-banner" class="banner muted" hidden>The scheduler is disabled in the config: requests are not queued or tracked.</div>
+  <div id="toast" class="toast" hidden></div>
+
+  <main id="dashboard" hidden>
+    <section>
+      <h2>Sessions <span id="session-count" class="count"></span></h2>
+      <table>
+        <thead>
+          <tr><th>Session</th><th>State</th><th>Time</th><th>Last prompt</th><th>Model</th><th>Client</th><th>Turns</th><th>Last turn</th><th></th></tr>
+        </thead>
+        <tbody id="sessions"></tbody>
+      </table>
+      <p id="no-sessions" class="empty" hidden>No sessions in the last 30 minutes.</p>
+    </section>
+
+    <section>
+      <h2>Models</h2>
+      <table>
+        <thead><tr><th>Model</th><th>Type</th><th>Status</th><th></th></tr></thead>
+        <tbody id="models"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <form id="login" class="login" hidden>
+    <h2>Log in</h2>
+    <input id="password" type="password" placeholder="Dashboard password" autocomplete="current-password" required>
+    <button class="primary" type="submit">Log in</button>
+    <p id="login-error" class="error"></p>
+  </form>
+  <p id="no-login" class="empty" hidden>Not authenticated. Open this page through the reverse proxy that signs you in.</p>
+
+  <script src="app.js"></script>
+</body>
+</html>

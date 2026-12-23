@@ -61,7 +61,7 @@ func TestSchedulerMiddlewareDisabledPassesThrough(t *testing.T) {
 	engine := gin.New()
 	sched := scheduler.NewScheduler(10 * time.Millisecond)
 	cfg := config.SchedulerConfig{Enabled: false, GatedPaths: []string{"/v1/chat/completions"}}
-	engine.Use(SchedulerMiddleware(sched, cfg))
+	engine.Use(SchedulerMiddleware(sched, nil, cfg))
 	engine.POST("/v1/chat/completions", func(c *gin.Context) { c.String(http.StatusOK, "ok") })
 
 	rec := httptest.NewRecorder()
@@ -77,7 +77,7 @@ func TestSchedulerMiddlewareSerializesGatedRequests(t *testing.T) {
 	engine := gin.New()
 	sched := scheduler.NewScheduler(10 * time.Millisecond)
 	cfg := config.SchedulerConfig{Enabled: true, GatedPaths: []string{"/v1/chat/completions"}}
-	engine.Use(SchedulerMiddleware(sched, cfg))
+	engine.Use(SchedulerMiddleware(sched, nil, cfg))
 
 	var inFlight int32
 	var maxSeen int32
@@ -128,7 +128,7 @@ func TestSchedulerMiddlewareReleasesOnPanic(t *testing.T) {
 	engine.Use(gin.Recovery())
 	sched := scheduler.NewScheduler(10 * time.Millisecond)
 	cfg := config.SchedulerConfig{Enabled: true, GatedPaths: []string{"/v1/chat/completions"}}
-	engine.Use(SchedulerMiddleware(sched, cfg))
+	engine.Use(SchedulerMiddleware(sched, nil, cfg))
 	engine.POST("/v1/chat/completions", func(c *gin.Context) {
 		if c.Request.Header.Get("X-Session-Id") == "panic" {
 			panic("boom")
@@ -178,7 +178,7 @@ func TestSchedulerMiddlewareRemovesQueuedRequestOnDisconnect(t *testing.T) {
 	engine := gin.New()
 	sched := scheduler.NewScheduler(10 * time.Millisecond)
 	cfg := config.SchedulerConfig{Enabled: true, GatedPaths: []string{"/v1/chat/completions"}}
-	engine.Use(SchedulerMiddleware(sched, cfg))
+	engine.Use(SchedulerMiddleware(sched, nil, cfg))
 
 	started := make(chan string, 8)   // session keys that reached the handler (hold the slot)
 	release := make(chan struct{}, 8) // one token lets one held handler finish
@@ -330,7 +330,7 @@ func heartbeatTestEngine(t *testing.T, cfg config.SchedulerConfig, handler gin.H
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
-	engine.Use(SchedulerMiddleware(scheduler.NewScheduler(10*time.Millisecond), cfg))
+	engine.Use(SchedulerMiddleware(scheduler.NewScheduler(10*time.Millisecond), nil, cfg))
 	engine.POST("/v1/chat/completions", handler)
 	return engine
 }
@@ -521,7 +521,7 @@ func TestSchedulerMiddlewareSkipsHandlerForCanceledRequest(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
 	cfg := config.SchedulerConfig{Enabled: true, GatedPaths: []string{"/v1/chat/completions"}}
-	engine.Use(SchedulerMiddleware(scheduler.NewScheduler(10*time.Millisecond), cfg))
+	engine.Use(SchedulerMiddleware(scheduler.NewScheduler(10*time.Millisecond), nil, cfg))
 
 	var handlerRan atomic.Bool
 	engine.POST("/v1/chat/completions", func(c *gin.Context) {
@@ -587,7 +587,7 @@ func TestSchedulerMiddlewareNoHeartbeatForOllamaNDJSON(t *testing.T) {
 	}
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
-	engine.Use(SchedulerMiddleware(scheduler.NewScheduler(10*time.Millisecond), cfg))
+	engine.Use(SchedulerMiddleware(scheduler.NewScheduler(10*time.Millisecond), nil, cfg))
 	final := `{"done":true,"done_reason":"stop"}` + "\n"
 	handler := func(c *gin.Context) {
 		time.Sleep(60 * time.Millisecond)
@@ -631,5 +631,203 @@ func TestSchedulerMiddlewareReportsUpstreamErrorAfterHeartbeat(t *testing.T) {
 	}
 	if !strings.Contains(body, `data: {"error":{"message":"No models loaded."`) {
 		t.Errorf("error not delivered as an SSE data line: %q", body)
+	}
+}
+
+// trackedEngine wires the middleware with a tracker in front of handler on path.
+func trackedEngine(sched *scheduler.Scheduler, tracker *scheduler.SessionTracker, cfg config.SchedulerConfig, path string, handler gin.HandlerFunc) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(SchedulerMiddleware(sched, tracker, cfg))
+	engine.POST(path, handler)
+	return engine
+}
+
+func sessionRequest(path string, sid string, body string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("X-Session-Id", sid)
+	req.Header.Set("User-Agent", "opencode/1.2.3")
+	return req
+}
+
+func waitRunning(t *testing.T, sched *scheduler.Scheduler, key string) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if running := sched.Snapshot().Running; running != nil && running.Key == key {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("session %s never started running", key)
+}
+
+func waitQueueLen(t *testing.T, sched *scheduler.Scheduler, n int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if len(sched.Snapshot().Queue) == n {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("queue never reached %d", n)
+}
+
+var gatedChat = config.SchedulerConfig{Enabled: true, GatedPaths: []string{"/v1/chat/completions"}}
+
+// The dashboard's metadata comes from the request itself.
+func TestSchedulerMiddlewareRecordsRequestMetadata(t *testing.T) {
+	sched := scheduler.NewScheduler(10 * time.Millisecond)
+	tracker := scheduler.NewSessionTracker(30*time.Minute, time.Now)
+	release := make(chan struct{})
+	engine := trackedEngine(sched, tracker, gatedChat, "/v1/chat/completions", func(c *gin.Context) {
+		<-release
+		c.String(http.StatusOK, `{"choices":[{"finish_reason":"stop"}]}`)
+	})
+
+	go engine.ServeHTTP(httptest.NewRecorder(), sessionRequest("/v1/chat/completions", "ses_meta",
+		`{"model":"qwen","messages":[{"role":"user","content":"fix the bug"}]}`))
+	waitRunning(t, sched, "sid:ses_meta")
+
+	running := sched.Snapshot().Running
+	if running.Model != "qwen" || running.Preview != "fix the bug" || running.Client != "opencode/1.2.3" || running.Path != "/v1/chat/completions" || running.ID == "" {
+		t.Errorf("running = %+v, want the request's metadata", running.Request)
+	}
+	close(release)
+}
+
+func TestSchedulerMiddlewareStopCancelsUpstreamContext(t *testing.T) {
+	sched := scheduler.NewScheduler(10 * time.Millisecond)
+	tracker := scheduler.NewSessionTracker(30*time.Minute, time.Now)
+	engine := trackedEngine(sched, tracker, gatedChat, "/v1/chat/completions", func(c *gin.Context) {
+		<-c.Request.Context().Done() // a generation that only ends when aborted
+		c.Status(http.StatusBadGateway)
+	})
+
+	finished := make(chan struct{})
+	go func() {
+		engine.ServeHTTP(httptest.NewRecorder(), sessionRequest("/v1/chat/completions", "ses_stop", `{"model":"m"}`))
+		close(finished)
+	}()
+	waitRunning(t, sched, "sid:ses_stop")
+
+	if !sched.CancelSession("sid:ses_stop") {
+		t.Fatal("CancelSession = false")
+	}
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("request context was not cancelled by Stop")
+	}
+	if got := tracker.List()[0].LastOutcome; got != scheduler.OutcomeCancelled {
+		t.Errorf("outcome = %q, want cancelled", got)
+	}
+}
+
+func TestSchedulerMiddlewareDroppedWaiterGets503(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		cfg       config.SchedulerConfig
+		wantSSE   bool
+		wantShape string
+	}{
+		{"plain JSON", gatedChat, false, `{"error":{"message":"request cancelled from the dashboard"`},
+		{"after a heartbeat", config.SchedulerConfig{Enabled: true, GatedPaths: []string{"/v1/chat/completions"}, HeartbeatAfter: time.Millisecond, HeartbeatInterval: 5 * time.Millisecond}, true, `data: {"error":{"message":"request cancelled from the dashboard"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sched := scheduler.NewScheduler(10 * time.Millisecond)
+			tracker := scheduler.NewSessionTracker(30*time.Minute, time.Now)
+			hold := make(chan struct{})
+			engine := trackedEngine(sched, tracker, test.cfg, "/v1/chat/completions", func(c *gin.Context) {
+				<-hold
+				c.String(http.StatusOK, `{"choices":[{"finish_reason":"stop"}]}`)
+			})
+
+			go engine.ServeHTTP(httptest.NewRecorder(), sessionRequest("/v1/chat/completions", "ses_holder", `{"stream":true}`))
+			waitRunning(t, sched, "sid:ses_holder")
+
+			dropped := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				engine.ServeHTTP(dropped, sessionRequest("/v1/chat/completions", "ses_dropped", `{"stream":true}`))
+				close(done)
+			}()
+			waitQueueLen(t, sched, 1)
+			time.Sleep(20 * time.Millisecond) // let a heartbeat land when enabled
+
+			sched.CancelSession("sid:ses_dropped")
+			<-done
+			close(hold)
+
+			body := dropped.Body.String()
+			if !strings.Contains(body, test.wantShape) {
+				t.Errorf("body = %q, want it to contain %q", body, test.wantShape)
+			}
+			if !test.wantSSE && dropped.Code != http.StatusServiceUnavailable {
+				t.Errorf("status = %d, want 503", dropped.Code)
+			}
+			if test.wantSSE && !strings.HasPrefix(body, heartbeatComment) {
+				t.Errorf("test precondition: no heartbeat before the drop: %q", body)
+			}
+			for _, session := range tracker.List() {
+				if session.Key == "sid:ses_dropped" && session.LastOutcome != scheduler.OutcomeCancelled {
+					t.Errorf("dropped outcome = %q, want cancelled", session.LastOutcome)
+				}
+			}
+		})
+	}
+}
+
+func TestSchedulerMiddlewareRecordsOutcomes(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		want   scheduler.Outcome
+	}{
+		{"stop", http.StatusOK, `{"choices":[{"finish_reason":"stop"}]}`, scheduler.OutcomeCompleted},
+		{"tool calls", http.StatusOK, `{"choices":[{"finish_reason":"tool_calls"}]}`, scheduler.OutcomeToolCall},
+		{"upstream error", http.StatusInternalServerError, `{"error":"boom"}`, scheduler.OutcomeError},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			sched := scheduler.NewScheduler(10 * time.Millisecond)
+			tracker := scheduler.NewSessionTracker(30*time.Minute, time.Now)
+			engine := trackedEngine(sched, tracker, gatedChat, "/v1/chat/completions", func(c *gin.Context) {
+				c.String(test.status, test.body)
+			})
+
+			engine.ServeHTTP(httptest.NewRecorder(), sessionRequest("/v1/chat/completions", "ses_out", `{}`))
+
+			sessions := tracker.List()
+			if len(sessions) != 1 || sessions[0].LastOutcome != test.want || sessions[0].Turns != 1 {
+				t.Errorf("sessions = %+v, want one turn ending %q", sessions, test.want)
+			}
+		})
+	}
+}
+
+func TestSchedulerMiddlewareRecordsClientLeft(t *testing.T) {
+	sched := scheduler.NewScheduler(10 * time.Millisecond)
+	tracker := scheduler.NewSessionTracker(30*time.Minute, time.Now)
+	engine := trackedEngine(sched, tracker, gatedChat, "/v1/chat/completions", func(c *gin.Context) {
+		<-c.Request.Context().Done()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := sessionRequest("/v1/chat/completions", "ses_gone", `{}`).WithContext(ctx)
+	finished := make(chan struct{})
+	go func() {
+		engine.ServeHTTP(httptest.NewRecorder(), req)
+		close(finished)
+	}()
+	waitRunning(t, sched, "sid:ses_gone")
+	cancel()
+	<-finished
+
+	if got := tracker.List()[0].LastOutcome; got != scheduler.OutcomeClientLeft {
+		t.Errorf("outcome = %q, want client left", got)
 	}
 }

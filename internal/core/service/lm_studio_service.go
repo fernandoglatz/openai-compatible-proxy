@@ -241,6 +241,30 @@ func (service *LMStudioService) doRequestWithWOL(ctx context.Context, req *http.
 // statuses included). The caller must close the response body. It serves callers
 // that translate the response instead of streaming it verbatim, like the Ollama API.
 func (service *LMStudioService) DoUpstreamRequest(ctx context.Context, method string, path string, body []byte) (*http.Response, error) {
+	req, err := service.newUpstreamRequest(ctx, method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	return service.doRequestWithWOL(ctx, req)
+}
+
+// DoUpstreamRequestNoWake is DoUpstreamRequest without Wake-on-LAN: a sleeping host
+// fails fast instead of being woken. The dashboard's model actions use it, since only
+// its explicit Wake button may wake the host.
+func (service *LMStudioService) DoUpstreamRequestNoWake(ctx context.Context, method string, path string, body []byte) (*http.Response, error) {
+	req, err := service.newUpstreamRequest(ctx, method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	return service.lmStudioAPI.DoRequest(ctx, req)
+}
+
+// WakeHost sends the Wake-on-LAN magic packet to the LM Studio host.
+func (service *LMStudioService) WakeHost(ctx context.Context) error {
+	return service.tryWakeOnLAN(ctx)
+}
+
+func (service *LMStudioService) newUpstreamRequest(ctx context.Context, method string, path string, body []byte) (*http.Request, error) {
 	url := service.lmStudioAPI.GetBaseURL() + path
 	log.Info(ctx).Msg(fmt.Sprintf("Sending %s request to LM Studio: %s", method, url))
 
@@ -254,8 +278,7 @@ func (service *LMStudioService) DoUpstreamRequest(ctx context.Context, method st
 	if utils.IsNotEmptyStr(apiKey) {
 		req.Header.Set(constants.AUTHORIZATION, constants.BEARER_PREFIX+apiKey)
 	}
-
-	return service.doRequestWithWOL(ctx, req)
+	return req, nil
 }
 
 // ProxyRequestStreaming forwards a request to LM Studio API with streaming support

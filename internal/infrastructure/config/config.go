@@ -28,6 +28,19 @@ type SchedulerConfig struct {
 	HeartbeatInterval time.Duration `yaml:"heartbeat-interval"`
 }
 
+// UIConfig protects the session dashboard under /ui. With neither a password nor a
+// trusted proxy configured, the dashboard is off.
+//
+// TrustedProxies lists the addresses (IPs or CIDRs) of a reverse proxy that
+// authenticates users itself, such as Traefik with a forward-auth middleware; a
+// request whose TCP peer is one of them is trusted with the user named in
+// ForwardedUserHeader (default X-Forwarded-User).
+type UIConfig struct {
+	Password            string   `yaml:"password"`
+	TrustedProxies      []string `yaml:"trusted-proxies"`
+	ForwardedUserHeader string   `yaml:"forwarded-user-header"`
+}
+
 type Config struct {
 	Server struct {
 		Listening   string `yaml:"listening"`
@@ -67,6 +80,8 @@ type Config struct {
 	} `yaml:"log"`
 
 	Scheduler SchedulerConfig `yaml:"scheduler"`
+
+	UI UIConfig `yaml:"ui"`
 }
 
 type Tenant struct {

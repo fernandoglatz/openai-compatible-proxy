@@ -258,3 +258,11 @@ func TestOllamaGenerateRejectsMissingModel(t *testing.T) {
 		t.Errorf("status = %d, upstream calls = %d; want 400 and none", recorder.Code, stub.calls)
 	}
 }
+
+func (stub *upstreamStub) DoUpstreamRequestNoWake(ctx context.Context, method string, path string, body []byte) (*http.Response, error) {
+	return nil, errors.New("not used")
+}
+
+func (stub *upstreamStub) WakeHost(ctx context.Context) error {
+	return errors.New("not used")
+}

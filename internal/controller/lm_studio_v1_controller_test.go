@@ -211,3 +211,11 @@ func TestV1ListModelsForV0SyncedVLMModel(t *testing.T) {
 		t.Errorf("Capabilities = %+v, want both false: a v0-shaped entity with no stored Capabilities carries no way to know vlm implies vision", capabilities)
 	}
 }
+
+func (stub *stubLMStudioService) DoUpstreamRequestNoWake(ctx context.Context, method string, path string, body []byte) (*http.Response, error) {
+	return nil, errors.New("not used")
+}
+
+func (stub *stubLMStudioService) WakeHost(ctx context.Context) error {
+	return errors.New("not used")
+}

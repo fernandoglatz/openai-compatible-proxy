@@ -10,6 +10,10 @@ import (
 	"fernandoglatz/openai-compatible-proxy/internal/infrastructure/api"
 	"fernandoglatz/openai-compatible-proxy/internal/infrastructure/config"
 	"fernandoglatz/openai-compatible-proxy/internal/infrastructure/repository"
+	"fernandoglatz/openai-compatible-proxy/internal/ui"
+	"io/fs"
+	"net/http"
+	"path"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -51,7 +55,8 @@ func Setup(ctx context.Context, engine *gin.Engine) {
 		schedulerCfg.IdleTimeout = 10 * time.Second
 	}
 	requestScheduler := scheduler.NewScheduler(schedulerCfg.IdleTimeout)
-	schedulerMiddleware := controller.SchedulerMiddleware(requestScheduler, schedulerCfg)
+	sessionTracker := scheduler.NewSessionTracker(30*time.Minute, time.Now)
+	schedulerMiddleware := controller.SchedulerMiddleware(requestScheduler, sessionTracker, schedulerCfg)
 
 	// OpenAI routes - authenticated, use middleware to handle /v1/models specifically before proxy
 	routerV1 := router.Group("/v1")
@@ -114,8 +119,84 @@ func Setup(ctx context.Context, engine *gin.Engine) {
 	// Proxy catches chat, models/load, models/unload, models/download, models/download/status
 	routerAPIV1.Any("/*any", lmStudioProxyController.ProxyRequest)
 
+	registerDashboard(ctx, router, contextPath, requestScheduler, sessionTracker, modelService, lmStudioService, schedulerCfg.Enabled)
+
 	router.GET("/health", healthController.Health)
 	router.GET("/swagger-ui/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
 
 	log.Info(ctx).Msg("Routes configured")
+}
+
+// registerDashboard serves the session dashboard under /ui: the static page is public
+// (it holds no data), its API sits behind UIAuth, and state-changing calls also need
+// the dashboard's action header. Without any auth configured, every /ui route is 404.
+func registerDashboard(ctx context.Context, router *gin.RouterGroup, contextPath string, sched *scheduler.Scheduler, sessions *scheduler.SessionTracker, models *service.ModelService, lmStudio *service.LMStudioService, schedulerEnabled bool) {
+	uiAuth, err := controller.NewUIAuth(config.ApplicationConfig.UI, time.Now)
+	if err != nil {
+		log.Fatal(ctx).Msg(err.Error())
+	}
+	uiAuth.SetCookiePath(path.Join("/", contextPath, "ui"))
+	uiController := controller.NewUIController(sched, sessions, models, lmStudio, schedulerEnabled, time.Now)
+
+	if uiAuth.Enabled() {
+		log.Info(ctx).Msg("Session dashboard enabled at " + path.Join("/", contextPath, "ui") + "/")
+	}
+
+	dashboard := router.Group("/ui", func(ginCtx *gin.Context) {
+		if !uiAuth.Enabled() {
+			ginCtx.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		ginCtx.Next()
+	})
+	router.GET("/ui", func(ginCtx *gin.Context) {
+		if !uiAuth.Enabled() {
+			ginCtx.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		ginCtx.Redirect(http.StatusMovedPermanently, path.Join("/", contextPath, "ui")+"/")
+	})
+	dashboard.GET("/", serveDashboardFile("index.html"))
+	dashboard.GET("/app.js", serveDashboardFile("app.js"))
+	dashboard.GET("/style.css", serveDashboardFile("style.css"))
+
+	api := dashboard.Group("/api")
+	api.GET("/session", uiAuth.Session)
+	api.POST("/login", uiAuth.Login)
+	api.POST("/logout", uiAuth.Logout)
+
+	protected := api.Group("", uiAuth.Middleware())
+	protected.GET("/state", uiController.State)
+
+	actions := protected.Group("", uiAuth.RequireActionHeader())
+	actions.POST("/pause", uiController.Pause)
+	actions.POST("/resume", uiController.Resume)
+	actions.POST("/end-hold", uiController.EndHold)
+	actions.POST("/sessions/:key/stop", uiController.StopSession)
+	actions.POST("/sessions/:key/drop", uiController.DropSession)
+	actions.POST("/sessions/:key/prioritize", uiController.PrioritizeSession)
+	actions.POST("/models/load", uiController.LoadModel)
+	actions.POST("/models/unload", uiController.UnloadModel)
+	actions.POST("/wake", uiController.Wake)
+}
+
+var dashboardContentTypes = map[string]string{
+	".html": "text/html; charset=utf-8",
+	".js":   "text/javascript; charset=utf-8",
+	".css":  "text/css; charset=utf-8",
+}
+
+func serveDashboardFile(name string) gin.HandlerFunc {
+	content, err := fs.ReadFile(ui.Files(), name)
+	if err != nil {
+		panic("dashboard file missing from the build: " + name)
+	}
+	contentType := dashboardContentTypes[path.Ext(name)]
+
+	return func(ginCtx *gin.Context) {
+		ginCtx.Header("Cache-Control", "no-cache")
+		ginCtx.Header("X-Content-Type-Options", "nosniff")
+		ginCtx.Header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+		ginCtx.Data(http.StatusOK, contentType, content)
+	}
 }

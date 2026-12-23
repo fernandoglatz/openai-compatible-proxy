@@ -194,3 +194,114 @@ func TestGenerationRoutesResolveModelNames(t *testing.T) {
 		t.Errorf("upstream received:\n%s\nwant:\n%s", strings.Join(upstreamModels, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+// setupDashboard runs the real Setup with the given dashboard config and an upstream
+// that is never reached by these tests.
+func setupDashboard(t *testing.T, ui config.UIConfig) *gin.Engine {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	withDatabase(t)
+	upstream := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(upstream.Close)
+
+	config.ApplicationConfig.Server.ContextPath = "/"
+	config.ApplicationConfig.OpenAI.APIKeys = []string{"proxy-token"}
+	config.ApplicationConfig.LMStudio.URL = upstream.URL
+	config.ApplicationConfig.LMStudio.Timeout = 5 * time.Second
+	config.ApplicationConfig.LMStudio.WOL.Enabled = false
+	config.ApplicationConfig.Scheduler = config.SchedulerConfig{Enabled: true, IdleTimeout: 10 * time.Millisecond, GatedPaths: []string{"/v1/chat/completions"}}
+	config.ApplicationConfig.UI = ui
+	t.Cleanup(func() { config.ApplicationConfig.UI = config.UIConfig{} })
+
+	engine := gin.New()
+	Setup(context.Background(), engine)
+	return engine
+}
+
+func request(engine *gin.Engine, method string, path string, body string, cookie *http.Cookie, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, req)
+	return recorder
+}
+
+// Nobody configured the dashboard: it must not exist, page or API.
+func TestDashboardAbsentWhenUnconfigured(t *testing.T) {
+	engine := setupDashboard(t, config.UIConfig{})
+
+	for _, path := range []string{"/ui", "/ui/", "/ui/app.js", "/ui/api/state", "/ui/api/session"} {
+		if code := request(engine, http.MethodGet, path, "", nil, nil).Code; code != http.StatusNotFound {
+			t.Errorf("GET %s: %d, want 404", path, code)
+		}
+	}
+}
+
+func TestDashboardPasswordFlow(t *testing.T) {
+	engine := setupDashboard(t, config.UIConfig{Password: "s3cret"})
+
+	if recorder := request(engine, http.MethodGet, "/ui", "", nil, nil); recorder.Code != http.StatusMovedPermanently || recorder.Header().Get("Location") != "/ui/" {
+		t.Errorf("GET /ui: %d to %q, want a redirect to /ui/", recorder.Code, recorder.Header().Get("Location"))
+	}
+	page := request(engine, http.MethodGet, "/ui/", "", nil, nil)
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "<title>") || !strings.HasPrefix(page.Header().Get("Content-Type"), "text/html") {
+		t.Errorf("GET /ui/: %d %q", page.Code, page.Header().Get("Content-Type"))
+	}
+	if script := request(engine, http.MethodGet, "/ui/app.js", "", nil, nil); script.Code != http.StatusOK || !strings.Contains(script.Header().Get("Content-Type"), "javascript") {
+		t.Errorf("GET /ui/app.js: %d %q", script.Code, script.Header().Get("Content-Type"))
+	}
+
+	if code := request(engine, http.MethodGet, "/ui/api/state", "", nil, nil).Code; code != http.StatusUnauthorized {
+		t.Errorf("state before login: %d, want 401", code)
+	}
+
+	login := request(engine, http.MethodPost, "/ui/api/login", `{"password":"s3cret"}`, nil, nil)
+	if login.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", login.Code, login.Body.String())
+	}
+	var cookie *http.Cookie
+	for _, c := range login.Result().Cookies() {
+		cookie = c
+	}
+
+	state := request(engine, http.MethodGet, "/ui/api/state", "", cookie, nil)
+	if state.Code != http.StatusOK || !strings.Contains(state.Body.String(), `"queue":[]`) {
+		t.Errorf("state after login: %d %s", state.Code, state.Body.String())
+	}
+
+	if code := request(engine, http.MethodPost, "/ui/api/pause", "", cookie, nil).Code; code != http.StatusForbidden {
+		t.Errorf("pause without the action header: %d, want 403", code)
+	}
+	if code := request(engine, http.MethodPost, "/ui/api/pause", "", cookie, map[string]string{"X-Requested-With": "dashboard"}).Code; code != http.StatusOK {
+		t.Errorf("pause: %d, want 200", code)
+	}
+	if body := request(engine, http.MethodGet, "/ui/api/state", "", cookie, nil).Body.String(); !strings.Contains(body, `"paused":true`) {
+		t.Errorf("state after pause: %s", body)
+	}
+}
+
+// A dashboard session is not an API credential.
+func TestDashboardCookieDoesNotUnlockModelAPIs(t *testing.T) {
+	engine := setupDashboard(t, config.UIConfig{Password: "s3cret"})
+	login := request(engine, http.MethodPost, "/ui/api/login", `{"password":"s3cret"}`, nil, nil)
+	cookie := login.Result().Cookies()[0]
+
+	if code := request(engine, http.MethodPost, "/v1/chat/completions", `{"model":"m"}`, cookie, nil).Code; code != http.StatusUnauthorized {
+		t.Errorf("model API with only a dashboard cookie: %d, want 401", code)
+	}
+}
+
+func TestDashboardTrustedProxy(t *testing.T) {
+	engine := setupDashboard(t, config.UIConfig{TrustedProxies: []string{"192.0.2.0/24"}})
+
+	// httptest requests come from 192.0.2.1, inside the trusted range.
+	recorder := request(engine, http.MethodGet, "/ui/api/state", "", nil, map[string]string{"X-Forwarded-User": "fernando"})
+	if recorder.Code != http.StatusOK {
+		t.Errorf("state via trusted proxy: %d, want 200", recorder.Code)
+	}
+}

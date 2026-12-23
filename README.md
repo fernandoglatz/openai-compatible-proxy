@@ -18,6 +18,7 @@ A smart proxy service that provides unified API access to [LM Studio](https://lm
 - 🐳 **Docker Support**: Multi-platform images (amd64/arm64) with Docker Compose
 - 🔒 **Token Authentication**: Multiple revocable Bearer tokens guarding the OpenAI API
 - 🎯 **Model Name Resolution**: A repo name, display name or `name:latest` is rewritten to the LM Studio id it means, so clients don't hit "No models loaded"
+- 📊 **Session Dashboard**: Live view of queued and running sessions at `/ui/`, with stop, drop, reorder, pause and model controls
 - 🚦 **Sticky-Session Scheduler**: Serialize generation requests so the local model keeps one agent's context warm, switching sessions only after an idle window or a completed turn
 
 ## 🚀 Quick Start
@@ -274,6 +275,66 @@ log:
   format: TEXT  # TEXT or JSON
   colored: true
 ```
+
+### Session dashboard
+
+`/ui/` shows the sessions the scheduler tracks (the `X-Session-Id` of each agent), live:
+who holds the model, who's waiting and how long, each session's last prompt, model and
+client, how its last turn ended, plus the LM Studio host and its models.
+
+From the dashboard you can:
+
+- **Stop** a running generation. The proxy aborts the upstream call and the client gets
+  an error.
+- **Drop (✕)** a session's waiting requests. They get `503` (an SSE error event if they
+  were already receiving keep-alive pings).
+- **Prioritize (↑)** a waiting session, or **End hold** when a session keeps the slot
+  for its grace window.
+- **Pause** the scheduler. New prompts wait in the queue and the running one finishes.
+  Through a CDN with a response timeout (CloudFront: 60s), a long pause makes queued
+  requests time out.
+- **Load or unload** models, and **Wake PC**. Model actions never wake a sleeping host;
+  only the Wake button sends the magic packet.
+
+Sessions idle for 30 minutes drop off the list. Everything is in memory, so a restart
+clears it.
+
+The dashboard stays off (`404`) until one of these is configured:
+
+```yaml
+ui:
+  password: "a-long-random-password"   # password login, for a local install you expose
+  trusted-proxies: ["172.16.0.0/12"]   # a reverse proxy that authenticates users itself
+  forwarded-user-header: X-Forwarded-User
+```
+
+- **Password**: a login page that sets an `HttpOnly`, `SameSite=Strict` session cookie
+  valid for 7 days. Failed logins lock the form for a minute after 5 failures within a
+  minute.
+- **Trusted proxy**: a request whose TCP peer is in `trusted-proxies` and carries the
+  user header is signed in as that user. The check uses the connection's address, never
+  `X-Forwarded-For`, so a client that reaches the port directly can't pose as the proxy.
+- Dashboard actions also require the header `X-Requested-With: dashboard`, which the
+  page sends and a cross-site form can't.
+- A dashboard login is not an API credential: the model APIs still require a token from
+  `openai.api-keys`.
+
+#### Behind Traefik with OAuth
+
+Route only `/ui` through your authentication middleware, so API clients such as
+opencode, which can't follow a browser login, keep using their tokens on the main
+router:
+
+```yaml
+labels:
+  - "traefik.http.routers.llm.rule=Host(`llm.example.com`)"
+  - "traefik.http.routers.llm-ui.rule=Host(`llm.example.com`) && PathPrefix(`/ui`)"
+  - "traefik.http.routers.llm-ui.middlewares=oauth"   # e.g. traefik-forward-auth
+```
+
+Then set `ui.trusted-proxies` to the address Traefik connects from (its Docker network,
+e.g. `172.16.0.0/12`). If a CDN sits in front, it must forward cookies and must not
+cache `/ui*`.
 
 ### Model name resolution
 
